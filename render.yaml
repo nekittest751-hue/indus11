@@ -13,3 +13,7 @@ services:
         sync: false
       - key: AI_MODEL
         value: abliterated-model-large-v2
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_SESSION_KEY
+        sync: false
