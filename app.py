@@ -1,19 +1,23 @@
+import json
 import os
 import requests
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
 
 app = Flask(__name__, static_folder=None)
 BASE_URL = "https://api.abliteration.ai/v1"
 MODEL = os.getenv("AI_MODEL", "abliterated-model-large-v2")
 MAX_MESSAGES = 40
 
+
 @app.get("/")
 def index():
     return send_from_directory(".", "index.html")
 
+
 @app.get("/health")
 def health():
     return jsonify({"ok": True, "model": MODEL})
+
 
 @app.post("/api/chat")
 def chat():
@@ -40,31 +44,81 @@ def chat():
     if not safe_messages or safe_messages[-1]["role"] != "user":
         return jsonify({"error": "Последнее сообщение должно быть от пользователя."}), 400
 
-    try:
-        response = requests.post(
-            f"{BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={"model": MODEL, "messages": safe_messages, "temperature": 0.7},
-            timeout=120
-        )
-        if not response.ok:
-            try:
-                detail = response.json()
-            except ValueError:
-                detail = response.text[:1000]
-            return jsonify({"error": f"AI API вернул {response.status_code}", "detail": detail}), response.status_code
-        result = response.json()
-        answer = result["choices"][0]["message"]["content"]
-        if not isinstance(answer, str):
-            answer = str(answer)
-        return jsonify({"content": answer, "model": result.get("model", MODEL)})
-    except requests.Timeout:
-        return jsonify({"error": "Модель слишком долго отвечает. Попробуй ещё раз."}), 504
-    except requests.RequestException as exc:
-        app.logger.exception("AI provider request failed")
-        return jsonify({"error": "Не удалось связаться с AI API.", "detail": str(exc)}), 502
-    except (KeyError, IndexError, TypeError, ValueError):
-        return jsonify({"error": "API вернул неожиданный формат ответа."}), 502
+    def event(name, payload):
+        return "event: " + name + "\ndata: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+
+    @stream_with_context
+    def generate():
+        upstream = None
+        try:
+            upstream = requests.post(
+                f"{BASE_URL}/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={
+                    "model": MODEL,
+                    "messages": safe_messages,
+                    "temperature": 0.7,
+                    "stream": True,
+                    "stream_options": {"include_usage": True}
+                },
+                stream=True,
+                timeout=(15, 120)
+            )
+            if not upstream.ok:
+                try:
+                    detail = upstream.json()
+                except ValueError:
+                    detail = upstream.text[:1000]
+                yield event("error", {"error": f"AI API вернул {upstream.status_code}", "detail": detail})
+                return
+
+            for raw_line in upstream.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    yield event("done", {})
+                    return
+                try:
+                    chunk = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+
+                usage = chunk.get("usage")
+                if isinstance(usage, dict):
+                    yield event("usage", {
+                        "prompt_tokens": usage.get("prompt_tokens"),
+                        "completion_tokens": usage.get("completion_tokens"),
+                        "total_tokens": usage.get("total_tokens")
+                    })
+
+                for choice in chunk.get("choices") or []:
+                    delta = (choice.get("delta") or {}).get("content")
+                    if isinstance(delta, str) and delta:
+                        yield event("delta", {"content": delta})
+
+            yield event("done", {})
+        except requests.Timeout:
+            yield event("error", {"error": "Модель слишком долго отвечает. Попробуй ещё раз."})
+        except requests.RequestException:
+            app.logger.exception("AI provider stream failed")
+            yield event("error", {"error": "Не удалось связаться с AI API."})
+        except Exception:
+            app.logger.exception("Unexpected streaming error")
+            yield event("error", {"error": "Ошибка при обработке потокового ответа."})
+        finally:
+            if upstream is not None:
+                upstream.close()
+
+    return Response(
+        generate(),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"}
+    )
+
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
