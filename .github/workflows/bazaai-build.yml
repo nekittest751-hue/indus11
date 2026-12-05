@@ -1,0 +1,51 @@
+name: BazaAI Build and Test
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "**.py"
+      - "requirements.txt"
+      - ".github/workflows/bazaai-build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install pytest
+      - name: Compile Python files
+        run: python -m compileall -q .
+      - name: Run tests when present
+        run: |
+          if find . -maxdepth 3 -type f -name "test_*.py" -o -name "*_test.py" | grep -q .; then
+            pytest -q
+          else
+            echo "No pytest tests found; syntax check passed."
+          fi
+      - name: Build Windows EXE when main.py exists
+        if: hashFiles('main.py') != ''
+        run: |
+          pip install pyinstaller
+          pyinstaller --onefile --name BazaAI-App main.py
+      - name: Package project
+        run: |
+          mkdir -p dist
+          if [ -d dist ]; then find . -maxdepth 1 -type f ! -path './dist/*' -print0 | xargs -0 -r zip -q dist/project-source.zip; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazaai-build
+          path: |
+            dist/**
+            build/**
+          if-no-files-found: warn
+          retention-days: 7
